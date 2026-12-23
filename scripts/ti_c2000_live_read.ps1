@@ -28,6 +28,7 @@ param(
     [string]$ArrayName = '',
     [int]$Rows = 1,
     [int]$Columns = 1,
+    [string]$ElemType = 'uint16',
     [string]$FrozenFlag = 'gDmaReady',
     [string]$FrozenValue = 'true',
     [string]$SeqVar = 'gDmaSeq',
@@ -287,8 +288,57 @@ Info2 ('LOAD    : #{0} (this session), reads never download' -f $(if ($loadIdx) 
 Info2 ('OUT     : {0}' -f $state.out)
 
 # ---------------------------------------------------------------- array ------
+function Convert-RawWordsToElements {
+    param([object[]]$RawWords, [string]$TypeName)
+    $res = New-Object System.Collections.Generic.List[string]
+    $t = $TypeName.Trim().ToLowerInvariant()
+    if ($t -eq 'uint16') {
+        foreach ($w in $RawWords) { $res.Add(([uint16]([int64]$w -band 0xFFFF)).ToString([Globalization.CultureInfo]::InvariantCulture)) }
+    } elseif ($t -eq 'int16') {
+        foreach ($w in $RawWords) {
+            $u16 = [uint16]([int64]$w -band 0xFFFF)
+            $res.Add(([BitConverter]::ToInt16([BitConverter]::GetBytes($u16), 0)).ToString([Globalization.CultureInfo]::InvariantCulture))
+        }
+    } elseif ($t -eq 'uint32') {
+        for ($i = 0; $i + 1 -lt $RawWords.Count; $i += 2) {
+            $lo = [uint32]([int64]$RawWords[$i] -band 0xFFFF)
+            $hi = [uint32]([int64]$RawWords[$i + 1] -band 0xFFFF)
+            $res.Add((($lo -bor ($hi -shl 16))).ToString([Globalization.CultureInfo]::InvariantCulture))
+        }
+    } elseif ($t -eq 'int32') {
+        for ($i = 0; $i + 1 -lt $RawWords.Count; $i += 2) {
+            $lo = [int]([int64]$RawWords[$i] -band 0xFFFF)
+            $hi = [int]([int64]$RawWords[$i + 1] -band 0xFFFF)
+            $bytes = [byte[]]@(($lo -band 0xFF), (($lo -shr 8) -band 0xFF), ($hi -band 0xFF), (($hi -shr 8) -band 0xFF))
+            $res.Add(([BitConverter]::ToInt32($bytes, 0)).ToString([Globalization.CultureInfo]::InvariantCulture))
+        }
+    } elseif ($t -eq 'float32') {
+        for ($i = 0; $i + 1 -lt $RawWords.Count; $i += 2) {
+            $lo = [int]([int64]$RawWords[$i] -band 0xFFFF)
+            $hi = [int]([int64]$RawWords[$i + 1] -band 0xFFFF)
+            $bytes = [byte[]]@(($lo -band 0xFF), (($lo -shr 8) -band 0xFF), ($hi -band 0xFF), (($hi -shr 8) -band 0xFF))
+            $fv = [double][BitConverter]::ToSingle($bytes, 0)
+            $res.Add($fv.ToString('G7', [Globalization.CultureInfo]::InvariantCulture))
+        }
+    }
+    return $res.ToArray()
+}
+
 if ($ArrayName -or $LatestFrame) {
     $total = $Rows * $Columns
+    $elemTypeNorm = $ElemType.Trim().ToLowerInvariant()
+    if ($elemTypeNorm -notin @('auto','uint16','int16','uint32','int32','float32')) {
+        Out2 'USAGE: INVALID_ELEM_TYPE'; Out2 'RESULT: FAIL'
+        Out2 ('REASON: unsupported -ElemType "{0}" (use auto|uint16|int16|uint32|int32|float32)' -f $ElemType); exit 2
+    }
+    $resolvedType = $elemTypeNorm
+    $elemWords = 1
+    if ($Columns -gt 1) {
+        $resolvedType = 'uint16'
+        $elemWords = 1
+    } elseif ($elemTypeNorm -in @('uint32','int32','float32')) {
+        $elemWords = 2
+    }
     $softFail = New-Object System.Collections.Generic.List[string]
     if ($PreflightIssues) { $softFail.Add($PreflightIssues) }
     $fwBeforeValue = ''
@@ -331,7 +381,43 @@ if ($ArrayName -or $LatestFrame) {
             $softFail.Add(('{0} did not identify completed bank 0 or 1; bank 0 was copied for diagnosis' -f $BankVar))
         }
     }
-    $arr = Request ('ARRAY ' + $ArrayName + '|' + $Rows + '|' + $Columns)
+    if ($elemTypeNorm -eq 'auto' -and $Columns -eq 1) {
+        $szResp = Request-Soft ('VARS sizeof(' + $ArrayName + '[0])')
+        $szVal = if ($szResp -and $szResp.errors.Count -eq 0) { [string]$szResp.vars[('sizeof(' + $ArrayName + '[0])')] } else { '' }
+        if ($szVal -match '^\d+$' -and [int]$szVal -eq 2) { $elemWords = 2 } else { $elemWords = 1 }
+    }
+    $reqRows = if ($Columns -gt 1) { $Rows } else { $Rows * $elemWords }
+    $arr = Request ('ARRAY ' + $ArrayName + '|' + $reqRows + '|' + $Columns)
+    $rawArr = if ($arr.arr.Count -gt 0) { @(0..($arr.arr.Count - 1) | ForEach-Object { $arr.arr[$_] }) } else { @() }
+    $expectedWords = $total * $elemWords
+    $anchorAutoVal = ''
+    if ($elemTypeNorm -eq 'auto' -and $Columns -eq 1) {
+        $anchorAutoResp = Request-Soft ('VARS ' + $ArrayName + '[0]')
+        $anchorAutoVal = if ($anchorAutoResp -and $anchorAutoResp.errors.Count -eq 0) { [string]$anchorAutoResp.vars[($ArrayName + '[0]')] } else { '' }
+        if ($elemWords -eq 1) {
+            $resolvedType = if ($anchorAutoVal -match '^-\d+$') { 'int16' } else { 'uint16' }
+        } else {
+            $resolvedType = 'uint32'
+            if ($rawArr.Count -ge 2 -and $anchorAutoVal) {
+                $lo = [int]([int64]$rawArr[0] -band 0xFFFF)
+                $hi = [int]([int64]$rawArr[1] -band 0xFFFF)
+                $b4 = [byte[]]@(($lo -band 0xFF), (($lo -shr 8) -band 0xFF), ($hi -band 0xFF), (($hi -shr 8) -band 0xFF))
+                $asF = [double][BitConverter]::ToSingle($b4, 0)
+                $asI = [int64][BitConverter]::ToInt32($b4, 0)
+                $asU = [int64]([uint32]($lo -bor ($hi -shl 16)))
+                $avD = 0.0
+                if ($anchorAutoVal -match '^-\d+$' -and [int64]$anchorAutoVal -eq $asI) {
+                    $resolvedType = 'int32'
+                } elseif ($anchorAutoVal -match '^\d+$' -and [int64]$anchorAutoVal -eq $asU) {
+                    $resolvedType = 'uint32'
+                } elseif ([double]::TryParse($anchorAutoVal, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$avD) -and [double]::IsFinite($asF) -and [Math]::Abs($asF - $avD) -le 1.0) {
+                    $resolvedType = 'float32'
+                }
+            }
+        }
+    }
+    $decoded = if ($Columns -gt 1) { $rawArr } else { @(Convert-RawWordsToElements -RawWords $rawArr -TypeName $resolvedType) }
+    Out2 ('ELEMTYPE: {0} ({1} word(s)/elem)' -f $resolvedType, $elemWords)
     $post = if ($LatestFrame) { Request-Soft ('VARS ' + $SeqVar + '|' + $BankVar) }
             else { Request-Soft (('VARS ' + $FrozenFlag + '|' + $SeqVar).Trim('|')) }
     if (-not $post) { $post = [pscustomobject]@{ vars = [ordered]@{}; errors = @('no evidence response') } }
@@ -376,12 +462,12 @@ if ($ArrayName -or $LatestFrame) {
             $softFail.Add(('{0} changed while copying ({1} -> {2}): selected bank may have been reused' -f $BankVar,$preBank,$postBank))
         }
     }
-    if ($arr.arr.Count -ne $total) {
-        Out2 ('CHECK count: FAILED - got {0}, expected {1}' -f $arr.arr.Count, $total)
-        $softFail.Add(('got {0} values, expected {1}' -f $arr.arr.Count, $total))
+    if ($rawArr.Count -ne $expectedWords -or $decoded.Count -ne $total) {
+        Out2 ('CHECK count: FAILED - got {0} element(s) ({1} words), expected {2} ({3} words)' -f $decoded.Count, $rawArr.Count, $total, $expectedWords)
+        $softFail.Add(('got {0} values, expected {1}' -f $decoded.Count, $total))
     }
 
-    $got = $arr.arr.Count
+    $got = $decoded.Count
     $lines = New-Object System.Collections.Generic.List[string]
     # Columns > 1 = 每个点是一个多字段结构体（如 CtrlLog_t{ia,dac}）。
     # 扁平写成 index,value 会让使用者自己猜字段边界（偶数 ia / 奇数 dac），
@@ -394,25 +480,25 @@ if ($ArrayName -or $LatestFrame) {
             $cells = @(('{0}' -f $i))
             for ($c = 0; $c -lt $Columns; $c++) {
                 $idx = $i * $Columns + $c
-                $cells += $(if ($idx -lt $got) { [string]$arr.arr[$idx] } else { '' })
+                $cells += $(if ($idx -lt $got) { [string]$decoded[$idx] } else { '' })
             }
             $lines.Add(($cells -join ','))
         }
         Out2 ('LAYOUT  : {0} rows x {1} columns -> index,c1..c{1} (each row is one element of the struct)' -f $Rows, $Columns)
     } else {
         $lines.Add('index,value')
-        for ($i = 0; $i -lt $got; $i++) { $lines.Add(('{0},{1}' -f $i, $arr.arr[$i])) }
+        for ($i = 0; $i -lt $got; $i++) { $lines.Add(('{0},{1}' -f $i, $decoded[$i])) }
     }
     $csvPath = Join-Path $dataDir 'array.csv'
+    $namedCsvPath = Join-Path $dataDir ('array_' + $ArrayName + '.csv')
 
     # anchor: the first element must read the same both ways while the buffer is frozen.
-    # 多字段数组（结构体，Columns > 1）的 [0] 是 struct，DSS 的 evaluate 不支持结构体表达式，
-    # 这里降级为"跳过锚点、只保留点数判据"，并明确打印 SKIPPED，
-    # 而不是记成 soft_failures 让整次读变成 FAIL（2026-11-18 实测：gCtrlLog 1000x2 每次必 FAIL，
-    # 而同一份数据和 13:55 的成功记录逐值一致）。
     if ($got -gt 0) {
-        $anchor = Request-Soft ('VARS ' + $ArrayName + '[0]')
-        $anchorVal = if ($anchor -and $anchor.errors.Count -eq 0) { [string]$anchor.vars[($ArrayName + '[0]')] } else { '' }
+        $anchorVal = $anchorAutoVal
+        if (-not $anchorVal) {
+            $anchor = Request-Soft ('VARS ' + $ArrayName + '[0]')
+            $anchorVal = if ($anchor -and $anchor.errors.Count -eq 0) { [string]$anchor.vars[($ArrayName + '[0]')] } else { '' }
+        }
         if (-not $anchorVal) {
             if ($Columns -gt 1) {
                 Out2 ('CHECK anchor : SKIPPED - {0}[0] is a multi-field element (columns={1}); count is the structural check here' -f $ArrayName, $Columns)
@@ -420,11 +506,21 @@ if ($ArrayName -or $LatestFrame) {
                 Out2 ('CHECK anchor : FAILED - {0}[0] could not be evaluated' -f $ArrayName)
                 $softFail.Add(('anchor {0}[0] could not be evaluated' -f $ArrayName))
             }
-        } elseif ($anchorVal -match '^-?\d+$' -and ([int64]$arr.arr[0]) -ne ([int64]$anchorVal)) {
-            Out2 ('CHECK anchor : FAILED - {0}[0] evaluate={1} readData={2}' -f $ArrayName, $anchorVal, $arr.arr[0])
-            $softFail.Add(('{0}[0] reads {1} by evaluate but {2} by readData: the array layout may not match' -f $ArrayName, $anchorVal, $arr.arr[0]))
+        } elseif ($resolvedType -eq 'float32') {
+            $avD = 0.0; $dvD = 0.0
+            if ([double]::TryParse($anchorVal, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$avD) -and
+                [double]::TryParse([string]$decoded[0], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$dvD) -and
+                [double]::IsFinite($dvD) -and [Math]::Abs($dvD - $avD) -le 1.0) {
+                Out2 ('CHECK anchor : OK - {0}[0] evaluate={1} decoded={2} (float32)' -f $ArrayName, $anchorVal, $decoded[0])
+            } else {
+                Out2 ('CHECK anchor : FAILED - {0}[0] evaluate={1} readData={2}' -f $ArrayName, $anchorVal, $decoded[0])
+                $softFail.Add(('{0}[0] reads {1} by evaluate but {2} by readData: the array layout may not match' -f $ArrayName, $anchorVal, $decoded[0]))
+            }
+        } elseif ($anchorVal -match '^-?\d+$' -and ([int64]$decoded[0]) -ne ([int64]$anchorVal)) {
+            Out2 ('CHECK anchor : FAILED - {0}[0] evaluate={1} readData={2}' -f $ArrayName, $anchorVal, $decoded[0])
+            $softFail.Add(('{0}[0] reads {1} by evaluate but {2} by readData: the array layout may not match' -f $ArrayName, $anchorVal, $decoded[0]))
         } else {
-            Out2 ('CHECK anchor : OK - {0}[0] = {1} both ways' -f $ArrayName, $arr.arr[0])
+            Out2 ('CHECK anchor : OK - {0}[0] = {1} both ways' -f $ArrayName, $decoded[0])
         }
     }
     $fwAfter = if ($FwIdVar) { Request-Soft ('VARS ' + $FwIdVar) } else { $null }
@@ -445,6 +541,8 @@ if ($ArrayName -or $LatestFrame) {
         $softFail.Add(('application heartbeat stopped after the copy: ' + $appAliveAfter.reason))
     }
     [IO.File]::WriteAllLines($csvPath, $lines, $utf8Bom)
+    [IO.File]::WriteAllLines($namedCsvPath, $lines, $utf8Bom)
+    Out2 ('NAMED   : {0}' -f $namedCsvPath)
 
     $mapLines = New-Object System.Collections.Generic.List[string]
     $mapLines.Add('role,name,first,last,delta,status')

@@ -42,6 +42,7 @@ param(
     [string]$ArrayName = '',
     [int]$Rows = 1,
     [int]$Columns = 1,
+    [string]$ElemType = 'uint16',
     [string]$FrozenFlag = 'gDmaReady',
     [string]$FrozenValue = '1',
     [string]$SeqVar = 'gDmaSeq',
@@ -156,6 +157,10 @@ if ((-not $LatestFrame -and -not $ArrayName) -or ($ArrayName -and $ArrayName -no
     Out2 'REASON: use a simple array/flag/counter name, valid heartbeat candidates and positive wait time'; exit 2
 }
 if ($Rows -lt 1 -or $Columns -lt 1) { Out2 'USAGE: BAD_DIMENSIONS'; Out2 'RESULT: FAIL'; Out2 'REASON: Rows/Columns must be positive'; exit 2 }
+if ($ElemType.Trim().ToLowerInvariant() -notin @('auto','uint16','int16','uint32','int32','float32')) {
+    Out2 'USAGE: INVALID_ELEM_TYPE'; Out2 'RESULT: FAIL'
+    Out2 ('REASON: unsupported -ElemType "{0}" (use auto|uint16|int16|uint32|int32|float32)' -f $ElemType); exit 2
+}
 if ($null -ne $ValueMin -and $null -ne $ValueMax -and $ValueMin -gt $ValueMax) {
     Out2 'USAGE: BAD_VALUE_RANGE'; Out2 'RESULT: FAIL'; Out2 'REASON: ValueMin exceeds ValueMax'; exit 2
 }
@@ -282,6 +287,7 @@ if ($spec.mode -eq 'ReadOnly') {
         $largs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'ti_c2000_live_read.ps1'),
             '-ProjectPath', $ProjectPath, '-ArrayName', $ArrayName,
             '-Rows', [string]$Rows, '-Columns', [string]$Columns,
+            '-ElemType', $ElemType,
             '-FrozenFlag', $FrozenFlag, '-FrozenValue', $FrozenValue, '-SeqVar', $SeqVar,
             '-BankVar', $BankVar, '-Bank0Array', $Bank0Array, '-Bank1Array', $Bank1Array,
             '-HeartbeatExpr', $HeartbeatExpr, '-ParentPid', [string]$PID,
